@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -14,9 +15,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from modeling.src.data import (
+    EXPECTED_ANALYTICAL_SHA256,
     PHASE2B_FOLDS,
     build_target_samples,
     load_analytical_csv,
+    sha256_file,
     split_fold_masks,
 )
 from modeling.src.features import (
@@ -27,7 +30,33 @@ from modeling.src.features import (
     count_independent_branches,
 )
 
-DEFAULT_DATA_PATH = Path(r"D:\hcm_traffic_test\phase2a\analytical.csv")
+
+def resolve_train_csv_path() -> Path | None:
+    """Resolve Phase 2A analytical.csv from HCM_TRAFFIC_TRAIN_CSV env var or standard local paths."""
+    env_val = os.environ.get("HCM_TRAFFIC_TRAIN_CSV", "").strip()
+    if env_val:
+        candidate = Path(env_val)
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"HCM_TRAFFIC_TRAIN_CSV points to missing file: {candidate}"
+            )
+        actual_sha = sha256_file(candidate)
+        if actual_sha != EXPECTED_ANALYTICAL_SHA256:
+            raise ValueError(
+                f"HCM_TRAFFIC_TRAIN_CSV SHA-256 mismatch: {actual_sha} != {EXPECTED_ANALYTICAL_SHA256}"
+            )
+        return candidate
+
+    for fallback in (
+        REPO_ROOT.parent / "hcm_traffic_test" / "phase2a" / "analytical.csv",
+        REPO_ROOT / ".local" / "phase2a" / "analytical.csv",
+    ):
+        if fallback.is_file() and sha256_file(fallback) == EXPECTED_ANALYTICAL_SHA256:
+            return fallback
+    return None
+
+
+TRAIN_CSV_PATH = resolve_train_csv_path()
 
 
 def _make_synthetic_grid() -> pd.DataFrame:
@@ -136,11 +165,15 @@ class TestSyntheticBoundariesAndLeakage(unittest.TestCase):
         self.assertTrue((day2["hist_has_prior_day"] == 1.0).all())
 
 
-@unittest.skipUnless(DEFAULT_DATA_PATH.is_file(), "Phase 2A analytical.csv not present locally")
+@unittest.skipUnless(
+    TRAIN_CSV_PATH is not None,
+    "Set HCM_TRAFFIC_TRAIN_CSV to Phase 2A analytical.csv to run real-dataset tests",
+)
 class TestPhase2BRealDatasetInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw_df = load_analytical_csv(DEFAULT_DATA_PATH, verify_phase2a=True)
+        assert TRAIN_CSV_PATH is not None
+        cls.raw_df = load_analytical_csv(TRAIN_CSV_PATH, verify_phase2a=True)
         cls.samples, cls.target_counts = build_target_samples(cls.raw_df, horizon_minutes=15)
         cls.feat_5 = build_base_features(cls.raw_df, cls.samples, delay_minutes=5)
         cls.feat_10 = build_base_features(cls.raw_df, cls.samples, delay_minutes=10)

@@ -125,9 +125,13 @@ def build_base_features(
     *,
     delay_minutes: int = 5,
     horizon_minutes: int = HORIZON_MINUTES,
+    available_at_col: str | None = None,
 ) -> pd.DataFrame:
     """
     Build all non-fold-dependent features strictly using raw_df observations at <= t - delay_minutes.
+    If available_at_col (float minutes-from-midnight, e.g. 16*60 + 6 + 3/60 for 16:06:03) is provided,
+    an observation is only visible at decision time t if BOTH obs_slot <= t - delay_minutes AND
+    obs_available_at <= t_minutes.
     Every lag is looked up by exact (local_date, segment_direction_id, timestamp) on the full grid.
     Never mutates raw_df; computes signal_density_per_km as an engineered static feature.
     """
@@ -166,25 +170,30 @@ def build_base_features(
     out["signal_density_per_km"] = 1000.0 * out["signal_count"] / out["segment_length_m"]
 
     # Build fast exact lookup dicts from raw_df (full grid, only valid measurements)
-    valid_ci_map: dict[tuple[str, str, str], float] = {}
-    valid_weather_map: dict[tuple[str, str, str], tuple[float, float]] = {}
-    # Per (date, route) sorted list of (slot_minutes, ci) with valid_ci == True
-    route_day_ci: dict[tuple[str, str], list[tuple[int, float]]] = {}
-    # Per (date, time_slot) dict of route -> ci with valid_ci == True (for spatial context)
-    slot_day_ci: dict[tuple[str, str], dict[str, float]] = {}
+    # Values store (measurement, avail_min) where avail_min is -inf when available_at_col is None
+    use_avail = available_at_col is not None and available_at_col in raw_df.columns
+    valid_ci_map: dict[tuple[str, str, str], tuple[float, float]] = {}
+    valid_weather_map: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+    # Per (date, route) sorted list of (slot_minutes, ci, avail_min) with valid_ci == True
+    route_day_ci: dict[tuple[str, str], list[tuple[int, float, float]]] = {}
+    # Per (date, time_slot) dict of route -> (ci, avail_min) with valid_ci == True
+    slot_day_ci: dict[tuple[str, str], dict[str, tuple[float, float]]] = {}
 
     for row in raw_df.itertuples(index=False):
         d = row.local_date
         r = row.segment_direction_id
         s = row.time_slot
         sm = int(row.slot_minutes)
+        av = float(getattr(row, available_at_col)) if use_avail else -np.inf
+        if np.isnan(av):
+            av = np.inf
         if bool(row.valid_ci) and pd.notna(row.ci):
             ci_val = float(row.ci)
-            valid_ci_map[(d, r, s)] = ci_val
-            route_day_ci.setdefault((d, r), []).append((sm, ci_val))
-            slot_day_ci.setdefault((d, s), {})[r] = ci_val
+            valid_ci_map[(d, r, s)] = (ci_val, av)
+            route_day_ci.setdefault((d, r), []).append((sm, ci_val, av))
+            slot_day_ci.setdefault((d, s), {})[r] = (ci_val, av)
         if bool(row.valid_weather) and pd.notna(row.precipitation_mm) and pd.notna(row.weather_code):
-            valid_weather_map[(d, r, s)] = (float(row.precipitation_mm), float(row.weather_code))
+            valid_weather_map[(d, r, s)] = (float(row.precipitation_mm), float(row.weather_code), av)
 
     # Ensure sorted by slot_minutes
     for k in route_day_ci:
@@ -213,11 +222,20 @@ def build_base_features(
     is_raining_avail = np.full(n, np.nan)
     weather_group_avail: list[str] = ["missing"] * n
 
+    def _lookup_ci(d_: str, r_: str, slot_: str | None, t_dec: float) -> float:
+        if slot_ is None:
+            return np.nan
+        rec = valid_ci_map.get((d_, r_, slot_))
+        if rec is None or rec[1] > t_dec:
+            return np.nan
+        return rec[0]
+
     for idx, row in enumerate(out.itertuples(index=False)):
         d = row.local_date
         r = row.segment_direction_id
         s = row.time_slot
         t_min = int(row.slot_minutes)
+        t_dec = float(t_min)
         cutoff_min = t_min - delay_minutes
 
         # Exact timestamp lags: t-d, t-d-5, t-d-10
@@ -225,9 +243,9 @@ def build_base_features(
         s2 = shift_slot(s, -(delay_minutes + SLOT_STEP_MINUTES))
         s3 = shift_slot(s, -(delay_minutes + 2 * SLOT_STEP_MINUTES))
 
-        v1 = valid_ci_map.get((d, r, s1), np.nan) if s1 is not None else np.nan
-        v2 = valid_ci_map.get((d, r, s2), np.nan) if s2 is not None else np.nan
-        v3 = valid_ci_map.get((d, r, s3), np.nan) if s3 is not None else np.nan
+        v1 = _lookup_ci(d, r, s1, t_dec)
+        v2 = _lookup_ci(d, r, s2, t_dec)
+        v3 = _lookup_ci(d, r, s3, t_dec)
 
         ci_lag_1[idx] = v1
         ci_lag_2[idx] = v2
@@ -243,12 +261,12 @@ def build_base_features(
         if len(valid_window) == 3:
             ind_has_all_3_lags[idx] = 1.0
 
-        # Most recent available intraday CI <= t - delay_minutes
+        # Most recent available intraday CI <= t - delay_minutes (and available_at <= t)
         last_ci = np.nan
         last_age = np.nan
         if cutoff_min >= SESSION_START_MINUTES:
-            for obs_min, obs_ci in reversed(route_day_ci.get((d, r), [])):
-                if obs_min <= cutoff_min:
+            for obs_min, obs_ci, obs_av in reversed(route_day_ci.get((d, r), [])):
+                if obs_min <= cutoff_min and obs_av <= t_dec:
                     last_ci = obs_ci
                     last_age = float(t_min - obs_min)
                     break
@@ -266,10 +284,12 @@ def build_base_features(
         else:
             ind_has_exact_lag[idx] = 1.0
 
-        # Spatial context: other 11 routes at exact t - delay_minutes
+        # Spatial context: other 11 routes at exact t - delay_minutes (and available_at <= t)
         if s1 is not None:
             others = [
-                val for other_r, val in slot_day_ci.get((d, s1), {}).items() if other_r != r
+                val
+                for other_r, (val, av) in slot_day_ci.get((d, s1), {}).items()
+                if other_r != r and av <= t_dec
             ]
             if others:
                 c_mean = float(np.mean(others))
@@ -279,10 +299,11 @@ def build_base_features(
 
         # Weather at exact t - delay_minutes (no summing repeated 900s windows)
         if s1 is not None and (d, r, s1) in valid_weather_map:
-            p_val, w_code = valid_weather_map[(d, r, s1)]
-            precip_avail_mm[idx] = p_val
-            is_raining_avail[idx] = 1.0 if p_val > 0.0 else 0.0
-            weather_group_avail[idx] = _map_weather_group(w_code)
+            p_val, w_code, w_av = valid_weather_map[(d, r, s1)]
+            if w_av <= t_dec:
+                precip_avail_mm[idx] = p_val
+                is_raining_avail[idx] = 1.0 if p_val > 0.0 else 0.0
+                weather_group_avail[idx] = _map_weather_group(w_code)
 
     out["ci_lag_1"] = ci_lag_1
     out["ci_lag_2"] = ci_lag_2
