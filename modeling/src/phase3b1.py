@@ -354,8 +354,9 @@ def evaluate_single_model_across_folds(
             pipe.fit(tr_df[ALL_FEATURE_COLUMNS], y_tr)
             pred_tr = np.clip(pipe.predict(tr_df[ALL_FEATURE_COLUMNS]), 0.0, 1.0)
             pred_ev = np.clip(pipe.predict(ev_df[ALL_FEATURE_COLUMNS]), 0.0, 1.0)
-            # Flag rows without intraday observation relying on imputer/history
-            fb_ev = np.isnan(p_ev).astype(int)
+            # ML models predict natively via their own fitted pipeline even when P is missing
+            # (no switch to a separate fallback predictor -> is_fallback = 0)
+            fb_ev = np.zeros(len(ev_df), dtype=int)
 
         n_total = len(ev_df)
         n_tr_sc, mae_tr, rmse_tr, _ = _calc_metrics(

@@ -294,6 +294,20 @@ class TestPhase3B1FitIndependenceAndContract(unittest.TestCase):
             self.assertEqual(check["du_doan_rows"], 7 * 2 * 3148)
             self.assertLess(check["max_recompute_diff"], 1e-12)
 
+            # Verify standardized is_fallback semantics:
+            # Only B1_fallback & B3_hybrid switch to fallback predictor (116 at t-5, 209 at t-10).
+            # Ridge_ref, Ridge_selected, RF_selected, HGB_selected, B2_hist_mean have 0 fallbacks.
+            fb_counts: dict[tuple[str, str], int] = {}
+            for row in du_doan:
+                k = (row["mo_hinh"], row["scenario"])
+                fb_counts[k] = fb_counts.get(k, 0) + int(row["is_fallback"])
+            for m in ("B1_fallback", "B3_hybrid"):
+                self.assertEqual(fb_counts[(m, "t_minus_5")], 116)
+                self.assertEqual(fb_counts[(m, "t_minus_10")], 209)
+            for m in ("B2_hist_mean", "Ridge_ref", "Ridge_selected", "RF_selected", "HGB_selected"):
+                self.assertEqual(fb_counts[(m, "t_minus_5")], 0)
+                self.assertEqual(fb_counts[(m, "t_minus_10")], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
